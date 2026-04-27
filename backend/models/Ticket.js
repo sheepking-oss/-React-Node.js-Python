@@ -143,6 +143,31 @@ const ticketSchema = new mongoose.Schema({
       type: String,
       enum: ['standard', 'premium', 'urgent', 'custom'],
       default: 'standard'
+    },
+    firstResponseMinutes: {
+      type: Number,
+      description: '首响SLA时长（分钟）'
+    },
+    resolutionMinutes: {
+      type: Number,
+      description: '解决SLA时长（分钟）'
+    },
+    pausedTotalMinutes: {
+      type: Number,
+      default: 0,
+      description: '累计暂停时长（分钟）'
+    },
+    lastPausedAt: {
+      type: Date,
+      description: '上次暂停时间'
+    },
+    reopenInfo: {
+      reopenedFrom: String,
+      reopenedAt: Date,
+      reopenedBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User'
+      }
     }
   },
   satisfaction: {

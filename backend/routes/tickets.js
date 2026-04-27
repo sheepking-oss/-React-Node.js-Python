@@ -9,6 +9,7 @@ const KnowledgeBase = require('../models/KnowledgeBase');
 const ticketService = require('../services/ticketService');
 const aiService = require('../services/aiService');
 const stateMachine = require('../services/stateMachine');
+const ticketStateMachine = require('../services/ticketStateMachine');
 const Message = require('../models/Message');
 
 router.use(authMiddleware);
@@ -324,31 +325,25 @@ router.put('/:id/status', [
     }
 
     const { status, reason } = req.body;
-    const ticket = await Ticket.findById(req.params.id);
+    const ticketId = req.params.id;
 
-    if (!ticket) {
-      return res.status(404).json({ message: 'Ticket not found' });
-    }
+    const result = await ticketStateMachine.executeTransitionWithLock(
+      ticketId,
+      status,
+      req.user.userId,
+      { reason }
+    );
 
-    const currentStatus = ticket.status;
-    const isValidTransition = stateMachine.isValidTransition(currentStatus, status);
-
-    if (!isValidTransition) {
+    if (!result.success) {
       return res.status(400).json({
-        message: `Invalid status transition: ${currentStatus} -> ${status}`,
-        validTransitions: stateMachine.getValidTransitions(currentStatus)
+        error: result.error,
+        message: result.message || '状态变更失败',
+        details: result.details
       });
     }
 
-    const result = await stateMachine.transitionState(
-      ticket,
-      status,
-      req.user.userId,
-      reason
-    );
-
-    if (status === 'closed' && ticket.conversationId) {
-      const conversation = await Conversation.findById(ticket.conversationId);
+    if (status === 'closed' && result.ticket.conversationId) {
+      const conversation = await Conversation.findById(result.ticket.conversationId);
       if (conversation) {
         conversation.status = 'closed';
         conversation.closedAt = new Date();
@@ -357,15 +352,15 @@ router.put('/:id/status', [
         await conversation.save();
 
         const systemMessage = new Message({
-          conversationId: ticket.conversationId,
-          ticketId: ticket._id,
-          contextId: ticket.contextId,
+          conversationId: result.ticket.conversationId,
+          ticketId: result.ticket._id,
+          contextId: result.ticket.contextId,
           senderType: 'system',
-          content: `This conversation has been closed because ticket #${ticket.ticketNumber} has been closed.`,
+          content: `This conversation has been closed because ticket #${result.ticket.ticketNumber} has been closed.`,
           messageType: 'system',
           metadata: {
-            ticketId: ticket._id,
-            ticketNumber: ticket.ticketNumber,
+            ticketId: result.ticket._id,
+            ticketNumber: result.ticket.ticketNumber,
             ticketStatus: status,
             closedBy: req.user.userId
           }
@@ -375,9 +370,13 @@ router.put('/:id/status', [
     }
 
     res.json({
-      message: 'Status updated successfully',
+      message: '状态更新成功',
       ticket: result.ticket,
-      contextId: ticket.contextId
+      oldStatus: result.oldStatus,
+      newStatus: result.newStatus,
+      slaUpdates: result.slaUpdates,
+      isSLABreached: result.isSLABreached,
+      contextId: result.ticket.contextId
     });
   } catch (error) {
     console.error('Update status error:', error);
@@ -396,17 +395,11 @@ router.post('/:id/reopen', [
     }
 
     const { reason } = req.body;
-    const ticket = await Ticket.findById(req.params.id);
+    const ticketId = req.params.id;
 
+    const ticket = await Ticket.findById(ticketId);
     if (!ticket) {
       return res.status(404).json({ message: 'Ticket not found' });
-    }
-
-    if (!ticket.isClosedOrSolved()) {
-      return res.status(400).json({
-        message: 'Only closed or solved tickets can be reopened',
-        currentStatus: ticket.status
-      });
     }
 
     if (req.user.role === 'customer' &&
@@ -414,23 +407,33 @@ router.post('/:id/reopen', [
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    const reopenResult = await ticket.reopenTicket(
+    const result = await ticketStateMachine.reopenTicket(
+      ticketId,
       req.user.userId,
+      req.user.role,
       reason || 'Reopened by user'
     );
 
-    if (ticket.conversationId) {
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error,
+        message: result.message || '重开工单失败',
+        details: result.details
+      });
+    }
+
+    if (result.ticket.conversationId) {
       const systemMessage = new Message({
-        conversationId: ticket.conversationId,
-        ticketId: ticket._id,
-        contextId: ticket.contextId,
+        conversationId: result.ticket.conversationId,
+        ticketId: result.ticket._id,
+        contextId: result.ticket.contextId,
         senderType: 'system',
-        content: `Ticket #${ticket.ticketNumber} has been reopened.`,
+        content: `Ticket #${result.ticket.ticketNumber} has been reopened.`,
         messageType: 'system',
         metadata: {
-          ticketId: ticket._id,
-          ticketNumber: ticket.ticketNumber,
-          oldStatus: reopenResult.oldStatus,
+          ticketId: result.ticket._id,
+          ticketNumber: result.ticket.ticketNumber,
+          oldStatus: result.oldStatus,
           newStatus: 'open',
           reopenedBy: req.user.userId
         }
@@ -439,10 +442,14 @@ router.post('/:id/reopen', [
     }
 
     res.json({
-      message: 'Ticket reopened successfully',
-      ticket,
-      reopenResult,
-      contextId: ticket.contextId
+      message: '工单重开成功',
+      ticket: result.ticket,
+      oldStatus: result.oldStatus,
+      newStatus: result.newStatus,
+      reopenedAt: result.reopenedAt,
+      reopenedBy: result.reopenedBy,
+      reason: result.reason,
+      contextId: result.ticket.contextId
     });
   } catch (error) {
     console.error('Reopen ticket error:', error);
@@ -462,62 +469,59 @@ router.post('/:id/assign', [
     }
 
     const { assigneeId, reason } = req.body;
-    const ticket = await Ticket.findById(req.params.id);
+    const ticketId = req.params.id;
 
+    const ticket = await Ticket.findById(ticketId);
     if (!ticket) {
       return res.status(404).json({ message: 'Ticket not found' });
     }
 
-    const agent = await User.findById(assigneeId);
-    if (!agent || agent.role !== 'agent') {
-      return res.status(400).json({ message: 'Invalid agent' });
+    if (ticket.assigneeId && ticket.assigneeId.toString() === assigneeId) {
+      return res.status(400).json({ message: 'Ticket is already assigned to this agent' });
     }
 
-    const previousAssignee = ticket.assigneeId;
-
-    ticket.assigneeId = assigneeId;
-    ticket.assignmentHistory.push({
+    const result = await ticketStateMachine.reassignTicket(
+      ticketId,
       assigneeId,
-      assignedBy: req.user.userId,
-      assignedAt: new Date(),
-      reason: reason || 'Manual assignment'
-    });
+      req.user.userId,
+      req.user.role,
+      reason || 'Manual assignment'
+    );
 
-    if (ticket.status === 'new') {
-      ticket.status = 'open';
-      ticket.statusHistory.push({
-        status: 'open',
-        changedBy: req.user.userId,
-        changedAt: new Date(),
-        reason: 'Assigned to agent'
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error,
+        message: result.message || '分配工单失败',
+        details: result.details
       });
     }
 
-    await ticket.save();
+    const agent = await User.findById(assigneeId);
+    if (agent) {
+      agent.currentLoad = (agent.currentLoad || 0) + 1;
+      await agent.save();
+    }
 
-    if (previousAssignee && previousAssignee.toString() !== assigneeId) {
-      const previousAgent = await User.findById(previousAssignee);
+    if (result.oldAssigneeId && result.oldAssigneeId.toString() !== assigneeId) {
+      const previousAgent = await User.findById(result.oldAssigneeId);
       if (previousAgent) {
         previousAgent.currentLoad = Math.max(0, previousAgent.currentLoad - 1);
         await previousAgent.save();
       }
     }
 
-    agent.currentLoad = (agent.currentLoad || 0) + 1;
-    await agent.save();
-
-    if (ticket.conversationId) {
+    if (result.ticket.conversationId) {
       const systemMessage = new Message({
-        conversationId: ticket.conversationId,
-        ticketId: ticket._id,
-        contextId: ticket.contextId,
+        conversationId: result.ticket.conversationId,
+        ticketId: result.ticket._id,
+        contextId: result.ticket.contextId,
         senderType: 'system',
-        content: `Ticket assigned to agent ${agent.name}.`,
+        content: `Ticket assigned to agent ${agent?.name || assigneeId}.`,
         messageType: 'system',
         metadata: {
           action: 'assign',
           assigneeId,
-          assigneeName: agent.name,
+          assigneeName: agent?.name,
           assignedBy: req.user.userId
         }
       });
@@ -525,8 +529,12 @@ router.post('/:id/assign', [
     }
 
     res.json({
-      message: 'Ticket assigned successfully',
-      ticket
+      message: '工单分配成功',
+      ticket: result.ticket,
+      oldAssigneeId: result.oldAssigneeId,
+      newAssigneeId: result.newAssigneeId,
+      assignedAt: result.assignedAt,
+      reason: result.reason
     });
   } catch (error) {
     console.error('Assign ticket error:', error);
@@ -546,67 +554,51 @@ router.post('/:id/reassign', [
     }
 
     const { newAssigneeId, reason } = req.body;
-    const ticket = await Ticket.findById(req.params.id);
+    const ticketId = req.params.id;
 
-    if (!ticket) {
-      return res.status(404).json({ message: 'Ticket not found' });
-    }
-
-    const newAgent = await User.findById(newAssigneeId);
-    if (!newAgent || newAgent.role !== 'agent') {
-      return res.status(400).json({ message: 'Invalid agent' });
-    }
-
-    const currentAssignee = ticket.assigneeId;
-    if (currentAssignee && currentAssignee.toString() === newAssigneeId) {
-      return res.status(400).json({ message: 'Ticket is already assigned to this agent' });
-    }
-
-    ticket.assignmentHistory.push({
-      assigneeId: newAssigneeId,
-      assignedBy: req.user.userId,
-      assignedAt: new Date(),
+    const result = await ticketStateMachine.reassignTicket(
+      ticketId,
+      newAssigneeId,
+      req.user.userId,
+      req.user.role,
       reason
-    });
+    );
 
-    ticket.assigneeId = newAssigneeId;
-
-    if (ticket.status === 'solved') {
-      ticket.status = 'open';
-      ticket.statusHistory.push({
-        status: 'open',
-        changedBy: req.user.userId,
-        changedAt: new Date(),
-        reason: 'Reassigned to another agent'
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error,
+        message: result.message || '转派工单失败',
+        details: result.details
       });
     }
 
-    await ticket.save();
+    const newAgent = await User.findById(newAssigneeId);
+    if (newAgent) {
+      newAgent.currentLoad = (newAgent.currentLoad || 0) + 1;
+      await newAgent.save();
+    }
 
-    if (currentAssignee) {
-      const oldAgent = await User.findById(currentAssignee);
+    if (result.oldAssigneeId) {
+      const oldAgent = await User.findById(result.oldAssigneeId);
       if (oldAgent) {
         oldAgent.currentLoad = Math.max(0, oldAgent.currentLoad - 1);
         await oldAgent.save();
       }
     }
 
-    newAgent.currentLoad = (newAgent.currentLoad || 0) + 1;
-    await newAgent.save();
-
-    if (ticket.conversationId) {
+    if (result.ticket.conversationId) {
       const systemMessage = new Message({
-        conversationId: ticket.conversationId,
-        ticketId: ticket._id,
-        contextId: ticket.contextId,
+        conversationId: result.ticket.conversationId,
+        ticketId: result.ticket._id,
+        contextId: result.ticket.contextId,
         senderType: 'system',
-        content: `Ticket reassigned from ${currentAssignee ? 'previous agent' : 'unassigned'} to agent ${newAgent.name}. Reason: ${reason}`,
+        content: `Ticket reassigned from ${result.oldAssigneeId ? 'previous agent' : 'unassigned'} to agent ${newAgent?.name || newAssigneeId}. Reason: ${reason}`,
         messageType: 'system',
         metadata: {
           action: 'reassign',
           newAssigneeId,
-          newAssigneeName: newAgent.name,
-          previousAssigneeId: currentAssignee,
+          newAssigneeName: newAgent?.name,
+          previousAssigneeId: result.oldAssigneeId,
           reason
         }
       });
@@ -614,8 +606,12 @@ router.post('/:id/reassign', [
     }
 
     res.json({
-      message: 'Ticket reassigned successfully',
-      ticket
+      message: '工单转派成功',
+      ticket: result.ticket,
+      oldAssigneeId: result.oldAssigneeId,
+      newAssigneeId: result.newAssigneeId,
+      assignedAt: result.assignedAt,
+      reason: result.reason
     });
   } catch (error) {
     console.error('Reassign ticket error:', error);
@@ -635,30 +631,29 @@ router.post('/:id/escalate', [
     }
 
     const { reason, targetGroup } = req.body;
-    const ticket = await Ticket.findById(req.params.id);
+    const ticketId = req.params.id;
 
-    if (!ticket) {
-      return res.status(404).json({ message: 'Ticket not found' });
+    const result = await ticketStateMachine.escalateTicket(
+      ticketId,
+      req.user.userId,
+      req.user.role,
+      reason,
+      targetGroup
+    );
+
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error,
+        message: result.message || '升级工单失败',
+        details: result.details
+      });
     }
 
-    ticket.status = 'escalated';
-    ticket.priority = 'urgent';
-    ticket.groupId = targetGroup || ticket.groupId;
-
-    ticket.statusHistory.push({
-      status: 'escalated',
-      changedBy: req.user.userId,
-      changedAt: new Date(),
-      reason
-    });
-
-    await ticket.save();
-
-    if (ticket.conversationId) {
+    if (result.ticket.conversationId) {
       const systemMessage = new Message({
-        conversationId: ticket.conversationId,
-        ticketId: ticket._id,
-        contextId: ticket.contextId,
+        conversationId: result.ticket.conversationId,
+        ticketId: result.ticket._id,
+        contextId: result.ticket.contextId,
         senderType: 'system',
         content: `Ticket has been escalated. Reason: ${reason}`,
         messageType: 'system',
@@ -672,8 +667,12 @@ router.post('/:id/escalate', [
     }
 
     res.json({
-      message: 'Ticket escalated successfully',
-      ticket
+      message: '工单升级成功',
+      ticket: result.ticket,
+      oldStatus: result.oldStatus,
+      newStatus: result.newStatus,
+      slaUpdates: result.slaUpdates,
+      reason
     });
   } catch (error) {
     console.error('Escalate ticket error:', error);
@@ -891,6 +890,160 @@ router.get('/:id/messages', [
     });
   } catch (error) {
     console.error('Get ticket messages error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.get('/statuses/all', async (req, res) => {
+  try {
+    const statuses = ticketStateMachine.getAllStatuses();
+    res.json({ statuses });
+  } catch (error) {
+    console.error('Get all statuses error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.get('/statuses/transitions', async (req, res) => {
+  try {
+    const transitions = ticketStateMachine.getTransitionGraph();
+    res.json({ transitions });
+  } catch (error) {
+    console.error('Get transitions error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.get('/:id/lock-status', [
+  param('id').isMongoId()
+], requireRole('agent', 'admin'), async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const lockStatus = ticketStateMachine.getLockStatus(req.params.id);
+    res.json({
+      ticketId: req.params.id,
+      lockStatus
+    });
+  } catch (error) {
+    console.error('Get lock status error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.get('/:id/sla-check', [
+  param('id').isMongoId()
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const ticket = await Ticket.findById(req.params.id);
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (req.user.role === 'customer' &&
+        ticket.customerId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    const slaCheck = ticketStateMachine.checkSLABreach(ticket);
+
+    res.json({
+      ticketId: ticket._id,
+      ticketNumber: ticket.ticketNumber,
+      status: ticket.status,
+      slaCheck,
+      slaConfig: ticket.sla
+    });
+  } catch (error) {
+    console.error('SLA check error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.get('/:id/valid-transitions', [
+  param('id').isMongoId()
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const ticket = await Ticket.findById(req.params.id);
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (req.user.role === 'customer' &&
+        ticket.customerId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    const validTransitions = ticketStateMachine.getValidTransitions(ticket.status);
+    const statusInfo = ticketStateMachine.getStatusInfo(ticket.status);
+
+    res.json({
+      ticketId: ticket._id,
+      currentStatus: ticket.status,
+      currentStatusInfo: statusInfo,
+      validTransitions: validTransitions.transitions.map(status => ({
+        status,
+        info: ticketStateMachine.getStatusInfo(status)
+      })),
+      description: validTransitions.description
+    });
+  } catch (error) {
+    console.error('Get valid transitions error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.post('/:id/put-on-hold', [
+  param('id').isMongoId(),
+  body('reason').isString().notEmpty()
+], requireRole('agent', 'admin'), async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const { reason } = req.body;
+    const ticketId = req.params.id;
+
+    const result = await ticketStateMachine.putOnHold(
+      ticketId,
+      req.user.userId,
+      req.user.role,
+      reason
+    );
+
+    if (!result.success) {
+      return res.status(400).json({
+        error: result.error,
+        message: result.message || '暂停工单失败',
+        details: result.details
+      });
+    }
+
+    res.json({
+      message: '工单暂停成功',
+      ticket: result.ticket,
+      oldStatus: result.oldStatus,
+      newStatus: result.newStatus,
+      slaUpdates: result.slaUpdates,
+      reason
+    });
+  } catch (error) {
+    console.error('Put on hold error:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });

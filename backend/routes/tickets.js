@@ -9,6 +9,7 @@ const KnowledgeBase = require('../models/KnowledgeBase');
 const ticketService = require('../services/ticketService');
 const aiService = require('../services/aiService');
 const stateMachine = require('../services/stateMachine');
+const Message = require('../models/Message');
 
 router.use(authMiddleware);
 
@@ -17,6 +18,7 @@ router.get('/', [
   query('priority').optional().isString(),
   query('assigneeId').optional().isMongoId(),
   query('customerId').optional().isMongoId(),
+  query('contextId').optional().isString(),
   query('tags').optional().isString(),
   query('page').optional().isInt({ min: 1 }),
   query('limit').optional().isInt({ min: 1, max: 100 }),
@@ -29,8 +31,8 @@ router.get('/', [
       return res.status(400).json({ errors: errors.array() });
     }
 
-    const { 
-      status, priority, assigneeId, customerId, tags,
+    const {
+      status, priority, assigneeId, customerId, contextId, tags,
       page = 1, limit = 20, sortBy = 'createdAt', sortOrder = 'desc'
     } = req.query;
 
@@ -40,6 +42,7 @@ router.get('/', [
     if (priority) query.priority = priority;
     if (assigneeId) query.assigneeId = assigneeId;
     if (customerId) query.customerId = customerId;
+    if (contextId) query.contextId = contextId;
     if (tags) query.tags = { $in: tags.split(',') };
 
     if (req.user.role === 'customer') {
@@ -74,11 +77,8 @@ router.get('/', [
   }
 });
 
-router.post('/', [
-  body('title').isString().notEmpty(),
-  body('description').isString().notEmpty(),
-  body('priority').optional().isIn(['low', 'medium', 'high', 'urgent']),
-  body('tags').optional().isArray()
+router.get('/by-context/:contextId', [
+  param('contextId').isString().notEmpty()
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -86,9 +86,57 @@ router.post('/', [
       return res.status(400).json({ errors: errors.array() });
     }
 
-    const { title, description, priority, tags, category, subCategory } = req.body;
+    const { contextId } = req.params;
 
-    const ticket = await ticketService.createTicket({
+    const ticket = await Ticket.findByContextId(contextId);
+
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found for this context' });
+    }
+
+    if (req.user.role === 'customer' &&
+        ticket.customerId._id.toString() !== req.user.userId) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    const messages = await Message.findByContextId(contextId);
+
+    res.json({
+      ticket,
+      messages,
+      contextId
+    });
+  } catch (error) {
+    console.error('Get ticket by context error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.post('/', [
+  body('title').isString().notEmpty(),
+  body('description').isString().notEmpty(),
+  body('priority').optional().isIn(['low', 'medium', 'high', 'urgent']),
+  body('tags').optional().isArray(),
+  body('contextId').optional().isString(),
+  body('conversationId').optional().isMongoId()
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const { title, description, priority, tags, category, subCategory, contextId, conversationId } = req.body;
+
+    let existingConversation = null;
+    if (conversationId) {
+      existingConversation = await Conversation.findById(conversationId);
+      if (!existingConversation) {
+        return res.status(400).json({ message: 'Conversation not found' });
+      }
+    }
+
+    const ticketData = {
       title,
       description,
       priority: priority || 'medium',
@@ -97,7 +145,24 @@ router.post('/', [
       subCategory: subCategory || '',
       customerId: req.user.role === 'customer' ? req.user.userId : null,
       requesterId: req.user.userId
-    });
+    };
+
+    if (contextId) {
+      ticketData.contextId = contextId;
+    }
+
+    if (existingConversation) {
+      if (!ticketData.contextId && existingConversation.contextId) {
+        ticketData.contextId = existingConversation.contextId;
+      }
+      ticketData.conversationId = conversationId;
+    }
+
+    const ticket = await ticketService.createTicket(ticketData);
+
+    if (existingConversation) {
+      await ticket.bindToConversation(conversationId, req.user.userId);
+    }
 
     let aiRecommendations = null;
     try {
@@ -121,7 +186,8 @@ router.post('/', [
     res.status(201).json({
       message: 'Ticket created successfully',
       ticket,
-      aiRecommendations
+      aiRecommendations,
+      contextId: ticket.contextId
     });
   } catch (error) {
     console.error('Create ticket error:', error);
@@ -151,15 +217,98 @@ router.get('/:id', [
       return res.status(404).json({ message: 'Ticket not found' });
     }
 
-    if (req.user.role === 'customer' && 
+    if (req.user.role === 'customer' &&
         ticket.customerId._id.toString() !== req.user.userId) {
       return res.status(403).json({ message: 'Access denied' });
     }
 
-    res.json({ ticket });
+    const writeCheck = ticket.canWriteMessage(
+      req.user.role === 'agent' ? 'agent' : 'customer'
+    );
+
+    let messages = [];
+    if (ticket.conversationId) {
+      messages = await Message.find({ conversationId: ticket.conversationId })
+        .sort({ createdAt: 1 })
+        .populate('senderId', 'name email');
+    }
+
+    res.json({
+      ticket,
+      messages,
+      writeAccess: writeCheck,
+      isClosed: ticket.isClosedOrSolved(),
+      contextId: ticket.contextId
+    });
   } catch (error) {
     console.error('Get ticket error:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.post('/:id/bind-conversation', [
+  param('id').isMongoId(),
+  body('conversationId').isMongoId()
+], requireRole('agent', 'admin'), async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const { conversationId } = req.body;
+    const ticket = await Ticket.findById(req.params.id);
+
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    const conversation = await Conversation.findById(conversationId);
+    if (!conversation) {
+      return res.status(404).json({ message: 'Conversation not found' });
+    }
+
+    const bindResult = await ticket.bindToConversation(conversationId, req.user.userId);
+
+    res.json({
+      message: 'Ticket bound to conversation successfully',
+      bindResult,
+      ticket,
+      conversation
+    });
+  } catch (error) {
+    console.error('Bind ticket to conversation error:', error);
+    res.status(400).json({ message: error.message });
+  }
+});
+
+router.post('/:id/unbind-conversation', [
+  param('id').isMongoId(),
+  body('reason').optional().isString()
+], requireRole('agent', 'admin'), async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const { reason } = req.body;
+    const ticket = await Ticket.findById(req.params.id);
+
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    const unbindResult = await ticket.unbindFromConversation(req.user.userId, reason);
+
+    res.json({
+      message: 'Ticket unbound from conversation successfully',
+      unbindResult,
+      ticket
+    });
+  } catch (error) {
+    console.error('Unbind ticket from conversation error:', error);
+    res.status(400).json({ message: error.message });
   }
 });
 
@@ -199,18 +348,104 @@ router.put('/:id/status', [
     );
 
     if (status === 'closed' && ticket.conversationId) {
-      await Conversation.findByIdAndUpdate(
-        ticket.conversationId,
-        { status: 'closed' }
-      );
+      const conversation = await Conversation.findById(ticket.conversationId);
+      if (conversation) {
+        conversation.status = 'closed';
+        conversation.closedAt = new Date();
+        conversation.closedBy = req.user.userId;
+        conversation.contextState.isActive = false;
+        await conversation.save();
+
+        const systemMessage = new Message({
+          conversationId: ticket.conversationId,
+          ticketId: ticket._id,
+          contextId: ticket.contextId,
+          senderType: 'system',
+          content: `This conversation has been closed because ticket #${ticket.ticketNumber} has been closed.`,
+          messageType: 'system',
+          metadata: {
+            ticketId: ticket._id,
+            ticketNumber: ticket.ticketNumber,
+            ticketStatus: status,
+            closedBy: req.user.userId
+          }
+        });
+        await systemMessage.save();
+      }
     }
 
     res.json({
       message: 'Status updated successfully',
-      ticket: result.ticket
+      ticket: result.ticket,
+      contextId: ticket.contextId
     });
   } catch (error) {
     console.error('Update status error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.post('/:id/reopen', [
+  param('id').isMongoId(),
+  body('reason').optional().isString()
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const { reason } = req.body;
+    const ticket = await Ticket.findById(req.params.id);
+
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (!ticket.isClosedOrSolved()) {
+      return res.status(400).json({
+        message: 'Only closed or solved tickets can be reopened',
+        currentStatus: ticket.status
+      });
+    }
+
+    if (req.user.role === 'customer' &&
+        ticket.customerId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    const reopenResult = await ticket.reopenTicket(
+      req.user.userId,
+      reason || 'Reopened by user'
+    );
+
+    if (ticket.conversationId) {
+      const systemMessage = new Message({
+        conversationId: ticket.conversationId,
+        ticketId: ticket._id,
+        contextId: ticket.contextId,
+        senderType: 'system',
+        content: `Ticket #${ticket.ticketNumber} has been reopened.`,
+        messageType: 'system',
+        metadata: {
+          ticketId: ticket._id,
+          ticketNumber: ticket.ticketNumber,
+          oldStatus: reopenResult.oldStatus,
+          newStatus: 'open',
+          reopenedBy: req.user.userId
+        }
+      });
+      await systemMessage.save();
+    }
+
+    res.json({
+      message: 'Ticket reopened successfully',
+      ticket,
+      reopenResult,
+      contextId: ticket.contextId
+    });
+  } catch (error) {
+    console.error('Reopen ticket error:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });
@@ -270,6 +505,24 @@ router.post('/:id/assign', [
 
     agent.currentLoad = (agent.currentLoad || 0) + 1;
     await agent.save();
+
+    if (ticket.conversationId) {
+      const systemMessage = new Message({
+        conversationId: ticket.conversationId,
+        ticketId: ticket._id,
+        contextId: ticket.contextId,
+        senderType: 'system',
+        content: `Ticket assigned to agent ${agent.name}.`,
+        messageType: 'system',
+        metadata: {
+          action: 'assign',
+          assigneeId,
+          assigneeName: agent.name,
+          assignedBy: req.user.userId
+        }
+      });
+      await systemMessage.save();
+    }
 
     res.json({
       message: 'Ticket assigned successfully',
@@ -341,6 +594,25 @@ router.post('/:id/reassign', [
     newAgent.currentLoad = (newAgent.currentLoad || 0) + 1;
     await newAgent.save();
 
+    if (ticket.conversationId) {
+      const systemMessage = new Message({
+        conversationId: ticket.conversationId,
+        ticketId: ticket._id,
+        contextId: ticket.contextId,
+        senderType: 'system',
+        content: `Ticket reassigned from ${currentAssignee ? 'previous agent' : 'unassigned'} to agent ${newAgent.name}. Reason: ${reason}`,
+        messageType: 'system',
+        metadata: {
+          action: 'reassign',
+          newAssigneeId,
+          newAssigneeName: newAgent.name,
+          previousAssigneeId: currentAssignee,
+          reason
+        }
+      });
+      await systemMessage.save();
+    }
+
     res.json({
       message: 'Ticket reassigned successfully',
       ticket
@@ -381,6 +653,23 @@ router.post('/:id/escalate', [
     });
 
     await ticket.save();
+
+    if (ticket.conversationId) {
+      const systemMessage = new Message({
+        conversationId: ticket.conversationId,
+        ticketId: ticket._id,
+        contextId: ticket.contextId,
+        senderType: 'system',
+        content: `Ticket has been escalated. Reason: ${reason}`,
+        messageType: 'system',
+        metadata: {
+          action: 'escalate',
+          targetGroup,
+          reason
+        }
+      });
+      await systemMessage.save();
+    }
 
     res.json({
       message: 'Ticket escalated successfully',
@@ -483,6 +772,18 @@ router.post('/:id/satisfaction', [
 
     await ticket.save();
 
+    if (ticket.conversationId) {
+      const conversation = await Conversation.findById(ticket.conversationId);
+      if (conversation) {
+        conversation.satisfaction = {
+          score,
+          comment,
+          submittedAt: new Date()
+        };
+        await conversation.save();
+      }
+    }
+
     res.json({
       message: 'Satisfaction submitted successfully',
       satisfaction: ticket.satisfaction
@@ -512,25 +813,84 @@ router.get('/:id/history', [
     }
 
     const history = [
-      ...ticket.statusHistory.map(item => ({
+      ...(ticket.statusHistory || []).map(item => ({
         type: 'status',
         status: item.status,
         changedBy: item.changedBy,
         changedAt: item.changedAt,
-        reason: item.reason
+        reason: item.reason,
+        metadata: item.metadata
       })),
-      ...ticket.assignmentHistory.map(item => ({
+      ...(ticket.assignmentHistory || []).map(item => ({
         type: 'assignment',
         assignee: item.assigneeId,
         assignedBy: item.assignedBy,
         assignedAt: item.assignedAt,
-        reason: item.reason
+        reason: item.reason,
+        notes: item.notes
+      })),
+      ...(ticket.activityLog || []).map(item => ({
+        type: 'activity',
+        action: item.action,
+        description: item.description,
+        actor: item.actor,
+        actorType: item.actorType,
+        performedAt: item.performedAt,
+        metadata: item.metadata
       }))
-    ].sort((a, b) => new Date(a.changedAt || a.assignedAt) - new Date(b.changedAt || b.assignedAt));
+    ].sort((a, b) => new Date(a.changedAt || a.assignedAt || a.performedAt) - new Date(b.changedAt || b.assignedAt || b.performedAt));
 
     res.json({ history });
   } catch (error) {
     console.error('Get history error:', error);
+    res.status(500).json({ message: 'Server error', error: error.message });
+  }
+});
+
+router.get('/:id/messages', [
+  param('id').isMongoId(),
+  query('limit').optional().isInt({ min: 1, max: 200 }),
+  query('offset').optional().isInt({ min: 0 }),
+  query('sortOrder').optional().isIn(['asc', 'desc'])
+], async (req, res) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+      return res.status(400).json({ errors: errors.array() });
+    }
+
+    const { limit = 50, offset = 0, sortOrder = 'asc' } = req.query;
+    const ticket = await Ticket.findById(req.params.id);
+
+    if (!ticket) {
+      return res.status(404).json({ message: 'Ticket not found' });
+    }
+
+    if (req.user.role === 'customer' &&
+        ticket.customerId.toString() !== req.user.userId) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+
+    const messages = await Message.findByTicketId(ticket._id, {
+      limit: parseInt(limit),
+      offset: parseInt(offset),
+      sortOrder
+    });
+
+    const total = await Message.countDocuments({ ticketId: ticket._id });
+
+    res.json({
+      messages,
+      contextId: ticket.contextId,
+      pagination: {
+        offset: parseInt(offset),
+        limit: parseInt(limit),
+        total,
+        hasMore: offset + limit < total
+      }
+    });
+  } catch (error) {
+    console.error('Get ticket messages error:', error);
     res.status(500).json({ message: 'Server error', error: error.message });
   }
 });

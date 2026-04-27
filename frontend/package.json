@@ -1,0 +1,48 @@
+{
+  "name": "customer-service-frontend",
+  "version": "1.0.0",
+  "description": "客服平台 React 前端",
+  "private": true,
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-scripts": "5.0.1",
+    "react-router-dom": "^6.15.0",
+    "socket.io-client": "^4.7.2",
+    "axios": "^1.5.0",
+    "antd": "^5.9.0",
+    "@ant-design/icons": "^5.2.6",
+    "dayjs": "^1.11.9",
+    "recharts": "^2.8.0",
+    "uuid": "^9.0.0"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build",
+    "test": "react-scripts test",
+    "eject": "react-scripts eject"
+  },
+  "eslintConfig": {
+    "extends": [
+      "react-app",
+      "react-app/jest"
+    ]
+  },
+  "browserslist": {
+    "production": [
+      ">0.2%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 1 chrome version",
+      "last 1 firefox version",
+      "last 1 safari version"
+    ]
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.0",
+    "@types/react-dom": "^18.2.0"
+  },
+  "proxy": "http://localhost:3001"
+}

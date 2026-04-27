@@ -1,0 +1,14 @@
+{
+  "name": "customer-service-platform",
+  "version": "1.0.0",
+  "description": "智能客服工单与知识推荐平台",
+  "scripts": {
+    "dev": "concurrently \"npm run dev:backend \"npm run dev:ai\" \"npm run dev:frontend\"",
+    "dev:backend": "cd backend && npm run dev",
+    "dev:ai": "cd ai-service && python app.py",
+    "dev:frontend": "cd frontend && npm start"
+  },
+  "keywords": ["customer-service", "react", "nodejs", "python", "ai"],
+  "author": "",
+  "license": "MIT"
+}
